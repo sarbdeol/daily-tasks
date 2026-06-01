@@ -1,0 +1,14 @@
+[Unit]
+Description=Daily Tasks (FastAPI)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/taskapp
+EnvironmentFile=/opt/taskapp/.env
+ExecStart=/opt/taskapp/venv/bin/uvicorn app:app --host 0.0.0.0 --port 5007
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

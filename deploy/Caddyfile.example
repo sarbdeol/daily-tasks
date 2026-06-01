@@ -1,0 +1,14 @@
+# OPTIONAL — automatic free HTTPS once you have a domain.
+# 1) Point your domain's A record at the server IP.
+# 2) Install Caddy:  https://caddyserver.com/docs/install
+# 3) Put this in /etc/caddy/Caddyfile (replace the domain), then: systemctl restart caddy
+# Caddy fetches a Let's Encrypt cert automatically and proxies to the app.
+#
+# With HTTPS you also get the full "Install app" experience on Android + offline launch.
+
+tasks.yourdomain.com {
+    reverse_proxy 127.0.0.1:5007
+}
+
+# If you use Caddy, change the service to bind locally instead of 0.0.0.0:
+#   ExecStart=.../uvicorn app:app --host 127.0.0.1 --port 5007

@@ -139,18 +139,19 @@
 
     /* ----------------------------- add task sheet ----------------------------- */
     function AddTaskSheet({ open, onClose, onSaved, users, defaultUserId, dateStr }) {
-      const [title,setTitle]=useState(""); const [recurring,setRecurring]=useState(false);
+      const [text,setText]=useState(""); const [recurring,setRecurring]=useState(false);
       const [days,setDays]=useState([]); const [userId,setUserId]=useState(defaultUserId);
       const [busy,setBusy]=useState(false); const [err,setErr]=useState("");
-      useEffect(()=>{ if(open){ setTitle(""); setRecurring(false); setDays([weekday(dateStr)]); setUserId(defaultUserId); setErr(""); } },[open,defaultUserId,dateStr]);
+      useEffect(()=>{ if(open){ setText(""); setRecurring(false); setDays([weekday(dateStr)]); setUserId(defaultUserId); setErr(""); } },[open,defaultUserId,dateStr]);
       if(!open) return null;
       const toggleDay=(d)=>setDays(p=>p.includes(d)?p.filter(x=>x!==d):[...p,d]);
-      const canSave=title.trim() && (!recurring||days.length>0) && userId;
+      const titles=text.split("\n").map(s=>s.trim()).filter(Boolean);
+      const canSave=titles.length>0 && (!recurring||days.length>0) && userId;
       const save=async()=>{
         if(!canSave||busy) return; setBusy(true); setErr("");
         try{
-          await api("/tasks",{method:"POST",body:{
-            title:title.trim(), type:recurring?"recurring":"onetime",
+          await api("/tasks/bulk",{method:"POST",body:{
+            titles, type:recurring?"recurring":"onetime",
             days:recurring?[...days].sort():null, date:recurring?null:dateStr,
             user_id:userId }});
           onSaved(); onClose();
@@ -161,12 +162,13 @@
           <div className="absolute inset-0 bg-black/30" onClick={onClose}/>
           <div className="relative w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-3xl p-6 pb-8" style={{animation:"slideUp .25s ease"}}>
             <div className="flex items-center justify-between mb-5">
-              <h2 className="text-[20px] font-bold text-[#1C1C1E]">New Task</h2>
+              <h2 className="text-[20px] font-bold text-[#1C1C1E]">{titles.length>1?`New Tasks · ${titles.length}`:"New Task"}</h2>
               <button onClick={onClose} className="w-8 h-8 rounded-full bg-[#F2F2F7] flex items-center justify-center active:scale-90 transition"><X size={18} color="#8E8E93"/></button>
             </div>
-            <label className="text-[13px] font-semibold text-[#8E8E93] mb-1.5 block">WHAT NEEDS DOING?</label>
-            <input autoFocus value={title} onChange={e=>setTitle(e.target.value)} placeholder="e.g. Take 5 calls with Client X"
-              className="w-full bg-[#F2F2F7] rounded-xl px-4 py-3 text-[#1C1C1E] placeholder:text-[#C7C7CC] outline-none focus:ring-2 focus:ring-[#007AFF]/40 mb-5"/>
+            <label className="text-[13px] font-semibold text-[#8E8E93] mb-1.5 block">WHAT NEEDS DOING? <span className="font-medium text-[#C7C7CC]">— one task per line</span></label>
+            <textarea autoFocus value={text} onChange={e=>setText(e.target.value)} rows={4}
+              placeholder={"Add several at once, e.g.\nTake 5 calls with Client X\nSend daily report\nFollow up with new leads"}
+              className="w-full bg-[#F2F2F7] rounded-xl px-4 py-3 text-[#1C1C1E] placeholder:text-[#C7C7CC] outline-none focus:ring-2 focus:ring-[#007AFF]/40 mb-5 resize-none leading-relaxed"/>
             {users && users.length>1 && (
               <div className="mb-5">
                 <label className="text-[13px] font-semibold text-[#8E8E93] mb-1.5 block">ASSIGN TO</label>
@@ -190,11 +192,11 @@
                 ))}
               </div>
             ) : (
-              <p className="text-[13px] text-[#8E8E93] mb-5 px-1">One-time task for <span className="font-semibold text-[#1C1C1E]">{prettyDate(dateStr)}</span>.</p>
+              <p className="text-[13px] text-[#8E8E93] mb-5 px-1">{titles.length>1?"One-time tasks for ":"One-time task for "}<span className="font-semibold text-[#1C1C1E]">{prettyDate(dateStr)}</span>.</p>
             )}
             {err && <p className="text-[13px] text-[#FF3B30] mb-3 px-1">{err}</p>}
             <button onClick={save} disabled={!canSave||busy} className="w-full py-3.5 rounded-xl text-[17px] font-semibold text-white transition active:scale-[0.98]"
-              style={{background:(canSave&&!busy)?"#007AFF":"#C7C7CC"}}>{busy?"Saving…":"Add Task"}</button>
+              style={{background:(canSave&&!busy)?"#007AFF":"#C7C7CC"}}>{busy?"Saving…":titles.length>1?`Add ${titles.length} Tasks`:"Add Task"}</button>
           </div>
         </div>
       );
@@ -242,7 +244,16 @@
       const [tasks,setTasks]=useState([]); const [sheet,setSheet]=useState(false); const [loading,setLoading]=useState(true);
       const load=async()=>{ setLoading(true); try{ const r=await api(`/my/day?date=${dateStr}`); setTasks(r.tasks);}catch{} setLoading(false); };
       useEffect(()=>{ load(); },[dateStr]);
-      const setStatus=async(id,s)=>{ setTasks(p=>p.map(t=>t.id===id?{...t,status:s}:t)); try{ await api("/status",{method:"POST",body:{task_id:id,date:dateStr,status:s}});}catch{ load(); } };
+      const setStatus=async(id,s)=>{
+        const cur=tasks.find(t=>t.id===id); const comment=cur?.comment||"";
+        setTasks(p=>p.map(t=>t.id===id?{...t,status:s}:t));
+        try{ await api("/status",{method:"POST",body:{task_id:id,date:dateStr,status:s,comment}});}catch{ load(); }
+      };
+      const onNote=(id,val)=> setTasks(p=>p.map(t=>t.id===id?{...t,comment:val}:t));
+      const saveNote=async(id)=>{
+        const cur=tasks.find(t=>t.id===id); if(!cur) return;
+        try{ await api("/status",{method:"POST",body:{task_id:id,date:dateStr,status:cur.status,comment:cur.comment||""}});}catch{ load(); }
+      };
       const del=async(id)=>{ setTasks(p=>p.filter(t=>t.id!==id)); try{ await api(`/tasks/${id}`,{method:"DELETE"});}catch{ load(); } };
       const done=tasks.filter(t=>t.status==="done").length;
       const pct=tasks.length?Math.round(done/tasks.length*100):0;
@@ -275,6 +286,11 @@
                     <button onClick={()=>del(t.id)} className="w-7 h-7 rounded-full bg-[#F2F2F7] flex items-center justify-center active:scale-90 transition shrink-0"><Trash size={14} color="#FF3B30"/></button>
                   </div>
                   <SegStatus value={t.status} onChange={s=>setStatus(t.id,s)}/>
+                  {t.status!=="todo" && (
+                    <input value={t.comment||""} onChange={e=>onNote(t.id,e.target.value)} onBlur={()=>saveNote(t.id)}
+                      placeholder={t.status==="done"?"Add a note — how did it go? (optional)":"Add a note (optional)"}
+                      className="w-full mt-3 bg-[#F2F2F7] rounded-xl px-3.5 py-2.5 text-[14px] text-[#1C1C1E] placeholder:text-[#C7C7CC] outline-none focus:ring-2 focus:ring-[#007AFF]/40"/>
+                  )}
                 </div>
               ))}
             </div>
@@ -340,10 +356,13 @@
                       </div>
                       <div className="space-y-2 pl-1">
                         {list.map(t=>(
-                          <div key={t.id} className="flex items-center justify-between gap-3 py-1.5 border-t border-[#F2F2F7] first:border-t-0">
-                            <span className="text-[14px] text-[#1C1C1E] flex-1">{t.title}</span>
+                          <div key={t.id} className="flex items-start justify-between gap-3 py-1.5 border-t border-[#F2F2F7] first:border-t-0">
+                            <div className="flex-1 min-w-0">
+                              <span className="text-[14px] text-[#1C1C1E]">{t.title}</span>
+                              {t.comment && <p className="text-[12px] text-[#8E8E93] mt-0.5 flex items-start gap-1"><span>💬</span><span className="italic break-words">{t.comment}</span></p>}
+                            </div>
                             <StatusBadge value={t.status}/>
-                            <button onClick={()=>del(t.id)} className="active:scale-90 transition"><Trash size={14} color="#FF3B30"/></button>
+                            <button onClick={()=>del(t.id)} className="active:scale-90 transition mt-0.5"><Trash size={14} color="#FF3B30"/></button>
                           </div>
                         ))}
                       </div>

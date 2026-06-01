@@ -3,3 +3,4 @@ uvicorn[standard]
 sqlalchemy
 passlib
 pyjwt
+psycopg2-binary   # Postgres driver (used only when DATABASE_URL is set)

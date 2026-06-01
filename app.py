@@ -43,10 +43,19 @@ AVATAR_COLORS = ["#007AFF", "#34C759", "#FF9500", "#FF2D55",
 # pbkdf2_sha256 is pure-python: no native bcrypt build headaches on a VPS
 pwd = CryptContext(schemes=["pbkdf2_sha256"], deprecated="auto")
 
-engine = create_engine(
-    f"sqlite:///{BASE_DIR / 'tasks.db'}",
-    connect_args={"check_same_thread": False},
-)
+# Use an external database when DATABASE_URL is set (e.g. a free Neon/Supabase
+# Postgres so data survives Render redeploys); otherwise fall back to local SQLite.
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+if DATABASE_URL:
+    # Some providers hand out "postgres://", which SQLAlchemy no longer accepts.
+    if DATABASE_URL.startswith("postgres://"):
+        DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+    engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+else:
+    engine = create_engine(
+        f"sqlite:///{BASE_DIR / 'tasks.db'}",
+        connect_args={"check_same_thread": False},
+    )
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 Base = declarative_base()
 
@@ -61,6 +70,7 @@ class User(Base):
     password_plain = Column(String, default="")     # kept so admin can copy creds
     role = Column(String, default="user")          # "user" | "admin"
     color = Column(String, default="#007AFF")
+    manager_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
@@ -81,6 +91,7 @@ class StatusEntry(Base):
     task_id = Column(Integer, ForeignKey("tasks.id"), nullable=False, index=True)
     date = Column(String, nullable=False)           # YYYY-MM-DD
     status = Column(String, default="todo")         # todo | processing | done
+    comment = Column(String, default="")            # optional note, e.g. when done
     __table_args__ = (UniqueConstraint("task_id", "date", name="uq_task_date"),)
 
 
@@ -89,7 +100,10 @@ Base.metadata.create_all(engine)
 
 def migrate():
     """Bring an older tasks.db up to the current schema (email -> username,
-    add password_plain). Safe to run on every start; only acts if needed."""
+    add password_plain). Safe to run on every start; only acts if needed.
+    SQLite-only: a fresh Postgres gets the right schema from create_all()."""
+    if engine.dialect.name != "sqlite":
+        return
     from sqlalchemy import text
     with engine.begin() as conn:
         cols = [r[1] for r in conn.execute(text("PRAGMA table_info(users)"))]
@@ -111,6 +125,14 @@ def migrate():
                      "WHERE username=:u AND (password_plain IS NULL OR password_plain='')"),
                 {"p": ADMIN_PASSWORD, "u": ADMIN_USERNAME})
 
+        if "manager_id" not in cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN manager_id INTEGER"))
+
+        scols = [r[1] for r in conn.execute(text("PRAGMA table_info(status_entries)"))]
+        if "comment" not in scols:
+            conn.execute(text(
+                "ALTER TABLE status_entries ADD COLUMN comment VARCHAR DEFAULT ''"))
+
 
 migrate()
 
@@ -131,23 +153,24 @@ def task_applies(task: Task, date_str: str) -> bool:
 
 def serialize_user(u: User, include_secret: bool = False) -> dict:
     data = {"id": u.id, "username": u.username, "name": u.name,
-            "role": u.role, "color": u.color}
+            "role": u.role, "color": u.color, "manager_id": u.manager_id}
     if include_secret:
         data["password"] = u.password_plain or ""
     return data
 
 
-def serialize_task(t: Task, status_val: str) -> dict:
+def serialize_task(t: Task, status_val: str, comment: str = "") -> dict:
     return {
         "id": t.id, "user_id": t.user_id, "title": t.title,
         "type": t.type, "days": json.loads(t.days) if t.days else None,
-        "date": t.date, "status": status_val,
+        "date": t.date, "status": status_val, "comment": comment or "",
     }
 
 
-def status_for(db: Session, task_id: int, date_str: str) -> str:
+def status_info(db: Session, task_id: int, date_str: str) -> tuple[str, str]:
+    """Return (status, comment) for a task on a date; defaults if not set yet."""
     row = db.query(StatusEntry).filter_by(task_id=task_id, date=date_str).first()
-    return row.status if row else "todo"
+    return (row.status, row.comment or "") if row else ("todo", "")
 
 
 def create_token(user_id: int) -> str:
@@ -218,10 +241,19 @@ class TaskIn(BaseModel):
     user_id: int | None = None     # admin may assign to another user
 
 
+class BulkTaskIn(BaseModel):
+    titles: list[str]              # one task per title, all share the settings below
+    type: str                      # recurring | onetime
+    days: list[int] | None = None  # JS weekdays 0=Sun..6=Sat
+    date: str | None = None        # YYYY-MM-DD for onetime
+    user_id: int | None = None     # admin may assign to another user
+
+
 class StatusIn(BaseModel):
     task_id: int
     date: str
     status: str
+    comment: str | None = None     # optional note saved with the status
 
 
 # ---------------------------------------------------------------- auth routes
@@ -239,14 +271,16 @@ def me(u: User = Depends(current_user)):
 
 
 # ---------------------------------------------------------------- user mgmt (admin)
+# Each admin manages only their own users (User.manager_id == admin.id).
 @app.get("/api/users")
-def list_users(_: User = Depends(require_admin), db: Session = Depends(get_db)):
+def list_users(admin: User = Depends(require_admin), db: Session = Depends(get_db)):
     return [serialize_user(u, include_secret=True)
-            for u in db.query(User).order_by(User.created_at).all()]
+            for u in db.query(User).filter(User.manager_id == admin.id)
+                       .order_by(User.created_at).all()]
 
 
 @app.post("/api/users")
-def create_user(body: UserIn, _: User = Depends(require_admin),
+def create_user(body: UserIn, admin: User = Depends(require_admin),
                 db: Session = Depends(get_db)):
     username = body.username.lower().strip()
     if not username:
@@ -257,7 +291,8 @@ def create_user(body: UserIn, _: User = Depends(require_admin),
     u = User(username=username, name=body.name.strip(),
              password_hash=pwd.hash(body.password), password_plain=body.password,
              role="admin" if body.role == "admin" else "user",
-             color=AVATAR_COLORS[count % len(AVATAR_COLORS)])
+             color=AVATAR_COLORS[count % len(AVATAR_COLORS)],
+             manager_id=admin.id)              # new user belongs to its creator
     db.add(u)
     db.commit()
     db.refresh(u)
@@ -266,9 +301,9 @@ def create_user(body: UserIn, _: User = Depends(require_admin),
 
 @app.put("/api/users/{user_id}/password")
 def reset_password(user_id: int, body: PasswordIn,
-                   _: User = Depends(require_admin), db: Session = Depends(get_db)):
+                   admin: User = Depends(require_admin), db: Session = Depends(get_db)):
     u = db.get(User, user_id)
-    if not u:
+    if not u or u.manager_id != admin.id:
         raise HTTPException(404, "User not found")
     u.password_hash = pwd.hash(body.password)
     u.password_plain = body.password
@@ -282,6 +317,8 @@ def delete_user(user_id: int, admin: User = Depends(require_admin),
     if user_id == admin.id:
         raise HTTPException(400, "You can't delete your own account")
     u = db.get(User, user_id)
+    if u and u.manager_id != admin.id:
+        raise HTTPException(403, "Not one of your users")
     if not u:
         raise HTTPException(404, "User not found")
     task_ids = [t.id for t in db.query(Task).filter(Task.user_id == user_id).all()]
@@ -294,29 +331,62 @@ def delete_user(user_id: int, admin: User = Depends(require_admin),
 
 
 # ---------------------------------------------------------------- tasks
+def resolve_target(u: User, body_user_id, db: Session) -> int:
+    """Whose task this is: yourself, or one of your own users if you're an admin."""
+    if body_user_id and body_user_id != u.id:
+        if u.role != "admin":
+            raise HTTPException(403, "Only admin can assign tasks to others")
+        target = db.get(User, body_user_id)
+        if not target:
+            raise HTTPException(404, "Target user not found")
+        if target.manager_id != u.id:
+            raise HTTPException(403, "Not one of your users")
+        return body_user_id
+    return u.id
+
+
+def validate_schedule(type_, days, date):
+    if type_ not in ("recurring", "onetime"):
+        raise HTTPException(400, "Bad task type")
+    if type_ == "recurring" and not days:
+        raise HTTPException(400, "Pick at least one day")
+    if type_ == "onetime" and not date:
+        raise HTTPException(400, "One-time tasks need a date")
+
+
+def make_task(target_id, title, type_, days, date) -> Task:
+    return Task(user_id=target_id, title=title.strip(), type=type_,
+                days=json.dumps(sorted(days)) if days else None, date=date)
+
+
 @app.post("/api/tasks")
 def create_task(body: TaskIn, u: User = Depends(current_user),
                 db: Session = Depends(get_db)):
-    target_id = u.id
-    if body.user_id and body.user_id != u.id:
-        if u.role != "admin":
-            raise HTTPException(403, "Only admin can assign tasks to others")
-        if not db.get(User, body.user_id):
-            raise HTTPException(404, "Target user not found")
-        target_id = body.user_id
-    if body.type not in ("recurring", "onetime"):
-        raise HTTPException(400, "Bad task type")
-    if body.type == "recurring" and not body.days:
-        raise HTTPException(400, "Pick at least one day")
-    if body.type == "onetime" and not body.date:
-        raise HTTPException(400, "One-time tasks need a date")
-    t = Task(user_id=target_id, title=body.title.strip(), type=body.type,
-             days=json.dumps(sorted(body.days)) if body.days else None,
-             date=body.date)
+    target_id = resolve_target(u, body.user_id, db)
+    validate_schedule(body.type, body.days, body.date)
+    t = make_task(target_id, body.title, body.type, body.days, body.date)
     db.add(t)
     db.commit()
     db.refresh(t)
     return serialize_task(t, "todo")
+
+
+@app.post("/api/tasks/bulk")
+def create_tasks_bulk(body: BulkTaskIn, u: User = Depends(current_user),
+                      db: Session = Depends(get_db)):
+    """Create many tasks at once — all share the same type/days/date and user."""
+    target_id = resolve_target(u, body.user_id, db)
+    validate_schedule(body.type, body.days, body.date)
+    titles = [t.strip() for t in body.titles if t and t.strip()]
+    if not titles:
+        raise HTTPException(400, "Add at least one task")
+    tasks = [make_task(target_id, title, body.type, body.days, body.date)
+             for title in titles]
+    db.add_all(tasks)
+    db.commit()
+    for t in tasks:
+        db.refresh(t)
+    return {"created": len(tasks), "tasks": [serialize_task(t, "todo") for t in tasks]}
 
 
 @app.delete("/api/tasks/{task_id}", status_code=204)
@@ -346,8 +416,11 @@ def set_status(body: StatusIn, u: User = Depends(current_user),
     row = db.query(StatusEntry).filter_by(task_id=body.task_id, date=body.date).first()
     if row:
         row.status = body.status
+        if body.comment is not None:        # only touch the note when one is sent
+            row.comment = body.comment.strip()
     else:
-        db.add(StatusEntry(task_id=body.task_id, date=body.date, status=body.status))
+        db.add(StatusEntry(task_id=body.task_id, date=body.date, status=body.status,
+                           comment=(body.comment or "").strip()))
     db.commit()
     return {"ok": True}
 
@@ -355,24 +428,25 @@ def set_status(body: StatusIn, u: User = Depends(current_user),
 @app.get("/api/my/day")
 def my_day(date: str, u: User = Depends(current_user), db: Session = Depends(get_db)):
     tasks = db.query(Task).filter(Task.user_id == u.id).all()
-    out = [serialize_task(t, status_for(db, t.id, date))
+    out = [serialize_task(t, *status_info(db, t.id, date))
            for t in tasks if task_applies(t, date)]
     return {"date": date, "tasks": out}
 
 
 # ---------------------------------------------------------------- admin dashboard
 @app.get("/api/admin/day")
-def admin_day(date: str, _: User = Depends(require_admin),
+def admin_day(date: str, admin: User = Depends(require_admin),
               db: Session = Depends(get_db)):
-    users = db.query(User).order_by(User.created_at).all()
+    users = (db.query(User).filter(User.manager_id == admin.id)
+               .order_by(User.created_at).all())
     result, total, done, processing = [], 0, 0, 0
     for usr in users:
         tasks = db.query(Task).filter(Task.user_id == usr.id).all()
         applied = []
         for t in tasks:
             if task_applies(t, date):
-                s = status_for(db, t.id, date)
-                applied.append(serialize_task(t, s))
+                s, c = status_info(db, t.id, date)
+                applied.append(serialize_task(t, s, c))
                 total += 1
                 if s == "done":
                     done += 1

@@ -20,3 +20,5 @@ services:
         sync: false
       - key: TOKEN_DAYS
         value: "30"
+      - key: DATABASE_URL      # paste your Neon/Supabase Postgres URL here so data
+        sync: false            # survives redeploys. Leave blank = temporary SQLite.
