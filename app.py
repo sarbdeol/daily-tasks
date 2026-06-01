@@ -97,6 +97,16 @@ class StatusEntry(Base):
     __table_args__ = (UniqueConstraint("task_id", "date", name="uq_task_date"),)
 
 
+class DoneEvent(Base):
+    """One row per time a task is marked done on a date (so 'done' is countable)."""
+    __tablename__ = "done_events"
+    id = Column(Integer, primary_key=True)
+    task_id = Column(Integer, ForeignKey("tasks.id"), nullable=False, index=True)
+    date = Column(String, nullable=False, index=True)   # YYYY-MM-DD
+    note = Column(String, default="")                   # optional note for this one
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
 Base.metadata.create_all(engine)
 
 
@@ -161,18 +171,29 @@ def serialize_user(u: User, include_secret: bool = False) -> dict:
     return data
 
 
-def serialize_task(t: Task, status_val: str, comment: str = "") -> dict:
+def serialize_task(t: Task, status_val: str, comment: str = "", done=None) -> dict:
+    done = done or []
     return {
         "id": t.id, "user_id": t.user_id, "title": t.title,
         "type": t.type, "days": json.loads(t.days) if t.days else None,
         "date": t.date, "status": status_val, "comment": comment or "",
+        "done_count": len(done), "done": done,
     }
 
 
-def status_info(db: Session, task_id: int, date_str: str) -> tuple[str, str]:
-    """Return (status, comment) for a task on a date; defaults if not set yet."""
+def done_list(db: Session, task_id: int, date_str: str) -> list:
+    evs = (db.query(DoneEvent).filter_by(task_id=task_id, date=date_str)
+             .order_by(DoneEvent.created_at, DoneEvent.id).all())
+    return [{"id": e.id, "note": e.note or "",
+             "at": e.created_at.strftime("%H:%M") if e.created_at else ""} for e in evs]
+
+
+def status_info(db: Session, task_id: int, date_str: str):
+    """Return (status, comment, done_events) for a task on a date."""
     row = db.query(StatusEntry).filter_by(task_id=task_id, date=date_str).first()
-    return (row.status, row.comment or "") if row else ("todo", "")
+    status = row.status if row else "todo"
+    comment = (row.comment or "") if row else ""
+    return status, comment, done_list(db, task_id, date_str)
 
 
 def create_token(user_id: int) -> str:
@@ -268,6 +289,16 @@ class StatusIn(BaseModel):
     date: str
     status: str
     comment: str | None = None     # optional note saved with the status
+
+
+class DoneIn(BaseModel):
+    task_id: int
+    date: str
+    note: str | None = None        # optional note for this one "done"
+
+
+class NoteIn(BaseModel):
+    note: str | None = None
 
 
 # ---------------------------------------------------------------- auth routes
@@ -509,6 +540,66 @@ def set_status(body: StatusIn, u: User = Depends(current_user),
     return {"ok": True}
 
 
+def _set_status_row(db, task_id, date, status):
+    row = db.query(StatusEntry).filter_by(task_id=task_id, date=date).first()
+    if row:
+        row.status = status
+    else:
+        db.add(StatusEntry(task_id=task_id, date=date, status=status, comment=""))
+
+
+@app.post("/api/done")
+def add_done(body: DoneIn, u: User = Depends(current_user),
+             db: Session = Depends(get_db)):
+    """Record one 'done' for a task on a date (repeatable, optional note)."""
+    t = db.get(Task, body.task_id)
+    if not t:
+        raise HTTPException(404, "Task not found")
+    if not can_manage_task(u, t, db):
+        raise HTTPException(403, "Not your task")
+    db.add(DoneEvent(task_id=body.task_id, date=body.date,
+                     note=(body.note or "").strip()))
+    _set_status_row(db, body.task_id, body.date, "done")
+    db.commit()
+    done = done_list(db, body.task_id, body.date)
+    return {"count": len(done), "done": done, "status": "done"}
+
+
+@app.put("/api/done/{event_id}")
+def edit_done_note(event_id: int, body: NoteIn, u: User = Depends(current_user),
+                   db: Session = Depends(get_db)):
+    e = db.get(DoneEvent, event_id)
+    if not e:
+        raise HTTPException(404, "Not found")
+    t = db.get(Task, e.task_id)
+    if not t or not can_manage_task(u, t, db):
+        raise HTTPException(403, "Not your task")
+    e.note = (body.note or "").strip()
+    db.commit()
+    return {"ok": True}
+
+
+@app.delete("/api/done/{event_id}")
+def remove_done(event_id: int, u: User = Depends(current_user),
+                db: Session = Depends(get_db)):
+    """Undo one 'done'. If none remain, the task drops back to To Do."""
+    e = db.get(DoneEvent, event_id)
+    if not e:
+        raise HTTPException(404, "Not found")
+    t = db.get(Task, e.task_id)
+    if not t or not can_manage_task(u, t, db):
+        raise HTTPException(403, "Not your task")
+    task_id, date = e.task_id, e.date
+    db.delete(e)
+    db.commit()
+    done = done_list(db, task_id, date)
+    if not done:
+        _set_status_row(db, task_id, date, "todo")
+        db.commit()
+    return {"count": len(done), "done": done,
+            "status": "done" if done else "todo"}
+
+
 @app.get("/api/my/day")
 def my_day(date: str, u: User = Depends(current_user), db: Session = Depends(get_db)):
     tasks = db.query(Task).filter(Task.user_id == u.id).all()
@@ -529,8 +620,8 @@ def admin_day(date: str, admin: User = Depends(require_admin),
         applied = []
         for t in tasks:
             if task_applies(t, date):
-                s, c = status_info(db, t.id, date)
-                applied.append(serialize_task(t, s, c))
+                s, c, dn = status_info(db, t.id, date)
+                applied.append(serialize_task(t, s, c, dn))
                 total += 1
                 if s == "done":
                     done += 1
@@ -556,21 +647,25 @@ def admin_report(date: str, admin: User = Depends(require_admin),
                .order_by(User.created_at).all())
     buf = io.StringIO()
     w = csv.writer(buf)
-    w.writerow(["Date", "User", "Username", "Task", "Repeat", "Status", "Note"])
+    w.writerow(["Date", "User", "Username", "Task", "Repeat", "Status",
+                "Done count", "Notes"])
     status_label = {"todo": "To Do", "processing": "Processing", "done": "Done"}
     for usr in users:
         tasks = db.query(Task).filter(Task.user_id == usr.id).all()
         applied = [t for t in tasks if task_applies(t, date)]
         if not applied:
-            w.writerow([date, usr.name, usr.username, "(no tasks)", "", "", ""])
+            w.writerow([date, usr.name, usr.username, "(no tasks)", "", "", "", ""])
         for t in applied:
-            s, c = status_info(db, t.id, date)
+            s, c, dn = status_info(db, t.id, date)
             if t.type == "recurring":
                 repeat = " ".join(DAY_NAMES[d] for d in json.loads(t.days or "[]"))
             else:
                 repeat = "One-time"
+            done_notes = "; ".join(f"{i+1}. {e['note']}" if e['note'] else f"{i+1}."
+                                   for i, e in enumerate(dn))
+            note_cell = done_notes or c
             w.writerow([date, usr.name, usr.username, t.title, repeat,
-                        status_label.get(s, s), c])
+                        status_label.get(s, s), len(dn), note_cell])
     csv_bytes = buf.getvalue()
     filename = f"task4u-report-{date}.csv"
     return Response(content=csv_bytes, media_type="text/csv",

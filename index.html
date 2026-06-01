@@ -99,17 +99,19 @@
     }
 
     /* ----------------------------- shared UI ----------------------------- */
-    function SegStatus({ value, onChange }) {
+    function SegStatus({ value, onChange, doneCount=0 }) {
       return (
         <div className="flex bg-[#F2F2F7] rounded-xl p-1 gap-1">
           {["todo","processing","done"].map((s)=>{
             const m=STATUS_META[s], active=value===s;
+            const label = s==="done" ? (doneCount>0 ? `Done ×${doneCount}` : "Done") : m.label;
             return (
               <button key={s} onClick={()=>onChange(s)}
                 className="flex-1 flex items-center justify-center gap-1.5 py-2 rounded-lg text-[13px] font-semibold transition active:scale-95"
                 style={{ background:active?"#fff":"transparent", color:active?m.color:"#8E8E93",
-                         boxShadow:active?"0 1px 3px rgba(0,0,0,0.12)":"none" }}>
-                <m.Icon size={14} sw={2.5}/> {m.label}
+                         boxShadow:active?"0 1px 3px rgba(0,0,0,0.12)":"none" }}
+                title={s==="done"?"Tap to add one done (you can tap again to count more)":""}>
+                <m.Icon size={14} sw={2.5}/> {label}
               </button>
             );
           })}
@@ -324,14 +326,24 @@
       const load=async()=>{ setLoading(true); try{ const r=await api(`/my/day?date=${dateStr}`); setTasks(r.tasks);}catch{} setLoading(false); };
       useEffect(()=>{ load(); },[dateStr]);
       const setStatus=async(id,s)=>{
-        const cur=tasks.find(t=>t.id===id); const comment=cur?.comment||"";
+        if(s==="done") return addDone(id);            // each Done tap = +1
         setTasks(p=>p.map(t=>t.id===id?{...t,status:s}:t));
-        try{ await api("/status",{method:"POST",body:{task_id:id,date:dateStr,status:s,comment}});}catch{ load(); }
+        try{ await api("/status",{method:"POST",body:{task_id:id,date:dateStr,status:s}});}catch{ load(); }
       };
-      const onNote=(id,val)=> setTasks(p=>p.map(t=>t.id===id?{...t,comment:val}:t));
-      const saveNote=async(id)=>{
-        const cur=tasks.find(t=>t.id===id); if(!cur) return;
-        try{ await api("/status",{method:"POST",body:{task_id:id,date:dateStr,status:cur.status,comment:cur.comment||""}});}catch{ load(); }
+      const addDone=async(id)=>{
+        try{ const r=await api("/done",{method:"POST",body:{task_id:id,date:dateStr,note:""}});
+          setTasks(p=>p.map(t=>t.id===id?{...t,status:r.status,done:r.done,done_count:r.count}:t));
+        }catch{ load(); }
+      };
+      const onDoneNote=(id,eid,val)=> setTasks(p=>p.map(t=>t.id===id?{...t,done:(t.done||[]).map(e=>e.id===eid?{...e,note:val}:e)}:t));
+      const saveDoneNote=async(id,eid)=>{
+        const t=tasks.find(x=>x.id===id); const e=t&&(t.done||[]).find(e=>e.id===eid); if(!e) return;
+        try{ await api(`/done/${eid}`,{method:"PUT",body:{note:e.note||""}});}catch{ load(); }
+      };
+      const removeDone=async(id,eid)=>{
+        try{ const r=await api(`/done/${eid}`,{method:"DELETE"});
+          setTasks(p=>p.map(t=>t.id===id?{...t,status:r.status,done:r.done,done_count:r.count}:t));
+        }catch{ load(); }
       };
       const del=async(id)=>{ setTasks(p=>p.filter(t=>t.id!==id)); try{ await api(`/tasks/${id}`,{method:"DELETE"});}catch{ load(); } };
       const done=tasks.filter(t=>t.status==="done").length;
@@ -364,11 +376,20 @@
                     </div>
                     <button onClick={()=>del(t.id)} className="w-7 h-7 rounded-full bg-[#F2F2F7] flex items-center justify-center active:scale-90 transition shrink-0"><Trash size={14} color="#FF3B30"/></button>
                   </div>
-                  <SegStatus value={t.status} onChange={s=>setStatus(t.id,s)}/>
-                  {t.status!=="todo" && (
-                    <input value={t.comment||""} onChange={e=>onNote(t.id,e.target.value)} onBlur={()=>saveNote(t.id)}
-                      placeholder={t.status==="done"?"Add a note — how did it go? (optional)":"Add a note (optional)"}
-                      className="w-full mt-3 bg-[#F2F2F7] rounded-xl px-3.5 py-2.5 text-[14px] text-[#1C1C1E] placeholder:text-[#C7C7CC] outline-none focus:ring-2 focus:ring-[#007AFF]/40"/>
+                  <SegStatus value={t.status} onChange={s=>setStatus(t.id,s)} doneCount={t.done_count||0}/>
+                  {t.done_count>0 && (
+                    <div className="mt-3 space-y-2">
+                      <p className="text-[12px] text-[#8E8E93] font-medium px-1">Done {t.done_count}× — tap “Done” again to add one more</p>
+                      {t.done.map((e,i)=>(
+                        <div key={e.id} className="flex items-center gap-2">
+                          <span className="shrink-0 inline-flex items-center gap-1 text-[12px] font-bold text-[#34C759]"><Check size={12} sw={3}/>#{i+1}</span>
+                          <input value={e.note||""} onChange={ev=>onDoneNote(t.id,e.id,ev.target.value)} onBlur={()=>saveDoneNote(t.id,e.id)}
+                            placeholder="add a note (optional)"
+                            className="flex-1 min-w-0 bg-[#F2F2F7] rounded-lg px-3 py-2 text-[13px] text-[#1C1C1E] placeholder:text-[#C7C7CC] outline-none focus:ring-2 focus:ring-[#007AFF]/40"/>
+                          <button onClick={()=>removeDone(t.id,e.id)} title="Undo this one" className="w-7 h-7 rounded-full bg-[#F2F2F7] flex items-center justify-center active:scale-90 transition shrink-0"><X size={13} color="#8E8E93"/></button>
+                        </div>
+                      ))}
+                    </div>
                   )}
                 </div>
               ))}
@@ -453,7 +474,11 @@
                           <div key={t.id} className="flex items-start justify-between gap-3 py-1.5 border-t border-[#F2F2F7] first:border-t-0">
                             <div className="flex-1 min-w-0">
                               <span className="text-[14px] text-[#1C1C1E]">{t.title}</span>
-                              {t.comment && <p className="text-[12px] text-[#8E8E93] mt-0.5 flex items-start gap-1"><span>💬</span><span className="italic break-words">{t.comment}</span></p>}
+                              {t.done_count>0 && <span className="ml-1.5 text-[11px] font-bold text-[#34C759]">×{t.done_count}</span>}
+                              {(t.done||[]).filter(e=>e.note).map((e,i)=>(
+                                <p key={e.id} className="text-[12px] text-[#8E8E93] mt-0.5 flex items-start gap-1"><span>💬</span><span className="italic break-words">{e.note}</span></p>
+                              ))}
+                              {t.comment && t.done_count===0 && <p className="text-[12px] text-[#8E8E93] mt-0.5 flex items-start gap-1"><span>💬</span><span className="italic break-words">{t.comment}</span></p>}
                             </div>
                             <StatusBadge value={t.status}/>
                             <button onClick={()=>del(t.id)} className="active:scale-90 transition mt-0.5"><Trash size={14} color="#FF3B30"/></button>
