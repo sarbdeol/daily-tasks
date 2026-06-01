@@ -1,0 +1,466 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>Daily Tasks</title>
+
+  <!-- PWA: installable as a home-screen app on iPhone & Android -->
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <meta name="theme-color" content="#007AFF" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="Daily Tasks" />
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    html, body { background:#F2F2F7; -webkit-font-smoothing:antialiased; }
+    body { font-family:-apple-system,BlinkMacSystemFont,'SF Pro Display',system-ui,sans-serif; margin:0; }
+    @keyframes slideUp { from{transform:translateY(40px);opacity:0} to{transform:translateY(0);opacity:1} }
+    input { font-size:16px; } /* prevents iOS zoom-on-focus */
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <script type="text/babel" data-presets="react">
+    const { useState, useEffect, useMemo } = React;
+
+    /* ----------------------------- inline icons ----------------------------- */
+    const I = (p, path) => (props) => (
+      <svg viewBox="0 0 24 24" width={props.size||20} height={props.size||20}
+           fill="none" stroke={props.color||"currentColor"} strokeWidth={props.sw||2}
+           strokeLinecap="round" strokeLinejoin="round" {...p}>{path}</svg>
+    );
+    const Check    = I({}, <polyline points="20 6 9 17 4 12" />);
+    const Clock    = I({}, <g><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></g>);
+    const Circle   = I({}, <circle cx="12" cy="12" r="9" />);
+    const Plus     = I({}, <g><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></g>);
+    const ChevL    = I({}, <polyline points="15 18 9 12 15 6" />);
+    const ChevR    = I({}, <polyline points="9 18 15 12 9 6" />);
+    const Trash    = I({}, <g><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></g>);
+    const Repeat   = I({}, <g><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></g>);
+    const Users    = I({}, <g><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></g>);
+    const Grid     = I({}, <g><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></g>);
+    const X        = I({}, <g><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></g>);
+    const CheckCircle = I({}, <g><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></g>);
+    const LogOut   = I({}, <g><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></g>);
+    const Copy     = I({}, <g><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></g>);
+
+    /* ----------------------------- helpers ----------------------------- */
+    const DAYS = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];
+    const DAY_LETTERS = ["S","M","T","W","T","F","S"];
+    const iso = (d) => { const x=new Date(d); return `${x.getFullYear()}-${String(x.getMonth()+1).padStart(2,"0")}-${String(x.getDate()).padStart(2,"0")}`; };
+    const todayISO = () => iso(new Date());
+    const addDays = (s,n) => { const d=new Date(s+"T00:00:00"); d.setDate(d.getDate()+n); return iso(d); };
+    const weekday = (s) => new Date(s+"T00:00:00").getDay();
+    const prettyDate = (s) => new Date(s+"T00:00:00").toLocaleDateString(undefined,{weekday:"long",month:"short",day:"numeric"});
+
+    const STATUS_META = {
+      todo:       { label:"To Do",      color:"#8E8E93", bg:"#F2F2F7", Icon:Circle },
+      processing: { label:"Processing", color:"#FF9500", bg:"#FFF4E5", Icon:Clock  },
+      done:       { label:"Done",       color:"#34C759", bg:"#E7F9ED", Icon:Check  },
+    };
+
+    /* ----------------------------- api ----------------------------- */
+    async function api(path, opts={}) {
+      const token = localStorage.getItem("token");
+      const res = await fetch("/api"+path, {
+        ...opts,
+        headers: { "Content-Type":"application/json",
+                   ...(token ? {Authorization:"Bearer "+token} : {}),
+                   ...(opts.headers||{}) },
+        body: opts.body ? JSON.stringify(opts.body) : undefined,
+      });
+      if (res.status === 401) { localStorage.removeItem("token"); location.reload(); return; }
+      if (!res.ok) { let e={}; try{e=await res.json();}catch{} throw new Error(e.detail || "Something went wrong"); }
+      return res.status === 204 ? null : res.json();
+    }
+
+    async function copyText(text) {
+      try {
+        if (navigator.clipboard && window.isSecureContext) {
+          await navigator.clipboard.writeText(text); return true;
+        }
+      } catch {}
+      try { // fallback for http / older browsers
+        const ta=document.createElement("textarea");
+        ta.value=text; ta.style.position="fixed"; ta.style.opacity="0";
+        document.body.appendChild(ta); ta.focus(); ta.select();
+        const ok=document.execCommand("copy"); document.body.removeChild(ta);
+        return ok;
+      } catch { return false; }
+    }
+
+    /* ----------------------------- shared UI ----------------------------- */
+    function SegStatus({ value, onChange }) {
+      return (
+        <div className="flex bg-[#F2F2F7] rounded-xl p-1 gap-1">
+          {["todo","processing","done"].map((s)=>{
+            const m=STATUS_META[s], active=value===s;
+            return (
+              <button key={s} onClick={()=>onChange(s)}
+                className="flex-1 flex items-center justify-center gap-1.5 py-2 rounded-lg text-[13px] font-semibold transition active:scale-95"
+                style={{ background:active?"#fff":"transparent", color:active?m.color:"#8E8E93",
+                         boxShadow:active?"0 1px 3px rgba(0,0,0,0.12)":"none" }}>
+                <m.Icon size={14} sw={2.5}/> {m.label}
+              </button>
+            );
+          })}
+        </div>
+      );
+    }
+    function StatusBadge({ value }) {
+      const m=STATUS_META[value];
+      return (
+        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[12px] font-semibold whitespace-nowrap"
+              style={{ background:m.bg, color:m.color }}>
+          <m.Icon size={12} sw={2.8}/> {m.label}
+        </span>
+      );
+    }
+    function DateStrip({ dateStr, setDateStr }) {
+      const isToday = dateStr===todayISO();
+      return (
+        <div className="flex items-center justify-between mb-5">
+          <button onClick={()=>setDateStr(addDays(dateStr,-1))} className="w-9 h-9 rounded-full bg-white shadow-sm flex items-center justify-center active:scale-90 transition"><ChevL size={20} color="#007AFF"/></button>
+          <button onClick={()=>setDateStr(todayISO())} className="text-center active:opacity-60 transition">
+            <div className="text-[17px] font-bold text-[#1C1C1E]">{prettyDate(dateStr)}</div>
+            <div className="text-[12px] font-semibold" style={{color:isToday?"#007AFF":"#8E8E93"}}>{isToday?"Today":"Tap for today"}</div>
+          </button>
+          <button onClick={()=>setDateStr(addDays(dateStr,1))} className="w-9 h-9 rounded-full bg-white shadow-sm flex items-center justify-center active:scale-90 transition"><ChevR size={20} color="#007AFF"/></button>
+        </div>
+      );
+    }
+
+    /* ----------------------------- add task sheet ----------------------------- */
+    function AddTaskSheet({ open, onClose, onSaved, users, defaultUserId, dateStr }) {
+      const [title,setTitle]=useState(""); const [recurring,setRecurring]=useState(false);
+      const [days,setDays]=useState([]); const [userId,setUserId]=useState(defaultUserId);
+      const [busy,setBusy]=useState(false); const [err,setErr]=useState("");
+      useEffect(()=>{ if(open){ setTitle(""); setRecurring(false); setDays([weekday(dateStr)]); setUserId(defaultUserId); setErr(""); } },[open,defaultUserId,dateStr]);
+      if(!open) return null;
+      const toggleDay=(d)=>setDays(p=>p.includes(d)?p.filter(x=>x!==d):[...p,d]);
+      const canSave=title.trim() && (!recurring||days.length>0) && userId;
+      const save=async()=>{
+        if(!canSave||busy) return; setBusy(true); setErr("");
+        try{
+          await api("/tasks",{method:"POST",body:{
+            title:title.trim(), type:recurring?"recurring":"onetime",
+            days:recurring?[...days].sort():null, date:recurring?null:dateStr,
+            user_id:userId }});
+          onSaved(); onClose();
+        }catch(e){ setErr(e.message);} finally{ setBusy(false);}
+      };
+      return (
+        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center">
+          <div className="absolute inset-0 bg-black/30" onClick={onClose}/>
+          <div className="relative w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-3xl p-6 pb-8" style={{animation:"slideUp .25s ease"}}>
+            <div className="flex items-center justify-between mb-5">
+              <h2 className="text-[20px] font-bold text-[#1C1C1E]">New Task</h2>
+              <button onClick={onClose} className="w-8 h-8 rounded-full bg-[#F2F2F7] flex items-center justify-center active:scale-90 transition"><X size={18} color="#8E8E93"/></button>
+            </div>
+            <label className="text-[13px] font-semibold text-[#8E8E93] mb-1.5 block">WHAT NEEDS DOING?</label>
+            <input autoFocus value={title} onChange={e=>setTitle(e.target.value)} placeholder="e.g. Take 5 calls with Client X"
+              className="w-full bg-[#F2F2F7] rounded-xl px-4 py-3 text-[#1C1C1E] placeholder:text-[#C7C7CC] outline-none focus:ring-2 focus:ring-[#007AFF]/40 mb-5"/>
+            {users && users.length>1 && (
+              <div className="mb-5">
+                <label className="text-[13px] font-semibold text-[#8E8E93] mb-1.5 block">ASSIGN TO</label>
+                <div className="flex flex-wrap gap-2">
+                  {users.map(u=>(
+                    <button key={u.id} onClick={()=>setUserId(u.id)} className="px-3.5 py-2 rounded-full text-[14px] font-semibold transition active:scale-95"
+                      style={{background:userId===u.id?u.color:"#F2F2F7", color:userId===u.id?"#fff":"#1C1C1E"}}>{u.name}</button>
+                  ))}
+                </div>
+              </div>
+            )}
+            <button onClick={()=>setRecurring(r=>!r)} className="w-full flex items-center justify-between bg-[#F2F2F7] rounded-xl px-4 py-3 mb-3 active:scale-[0.99] transition">
+              <span className="flex items-center gap-2.5 text-[16px] text-[#1C1C1E]"><Repeat size={18} color="#007AFF"/> Repeat on certain days</span>
+              <span className="w-12 h-7 rounded-full p-0.5 flex transition" style={{background:recurring?"#34C759":"#E5E5EA", justifyContent:recurring?"flex-end":"flex-start"}}><span className="w-6 h-6 bg-white rounded-full shadow"/></span>
+            </button>
+            {recurring ? (
+              <div className="flex justify-between gap-1.5 mb-5 px-1">
+                {DAY_LETTERS.map((l,i)=>(
+                  <button key={i} onClick={()=>toggleDay(i)} className="flex-1 aspect-square rounded-full text-[15px] font-bold transition active:scale-90"
+                    style={{background:days.includes(i)?"#007AFF":"#F2F2F7", color:days.includes(i)?"#fff":"#8E8E93"}}>{l}</button>
+                ))}
+              </div>
+            ) : (
+              <p className="text-[13px] text-[#8E8E93] mb-5 px-1">One-time task for <span className="font-semibold text-[#1C1C1E]">{prettyDate(dateStr)}</span>.</p>
+            )}
+            {err && <p className="text-[13px] text-[#FF3B30] mb-3 px-1">{err}</p>}
+            <button onClick={save} disabled={!canSave||busy} className="w-full py-3.5 rounded-xl text-[17px] font-semibold text-white transition active:scale-[0.98]"
+              style={{background:(canSave&&!busy)?"#007AFF":"#C7C7CC"}}>{busy?"Saving…":"Add Task"}</button>
+          </div>
+        </div>
+      );
+    }
+
+    /* ----------------------------- login ----------------------------- */
+    function Login({ onLogin }) {
+      const [username,setUsername]=useState(""); const [password,setPassword]=useState("");
+      const [err,setErr]=useState(""); const [busy,setBusy]=useState(false);
+      const submit=async()=>{
+        if(!username||!password||busy) return; setBusy(true); setErr("");
+        try{
+          const r=await api("/auth/login",{method:"POST",body:{username,password}});
+          localStorage.setItem("token",r.token); onLogin(r.user);
+        }catch(e){ setErr(e.message); setBusy(false);}
+      };
+      return (
+        <div className="min-h-screen flex items-center justify-center px-6">
+          <div className="w-full max-w-sm">
+            <div className="text-center mb-8">
+              <div className="text-[44px] mb-1">✅</div>
+              <h1 className="text-[30px] font-bold text-[#1C1C1E]">Daily Tasks</h1>
+              <p className="text-[15px] text-[#8E8E93]">Sign in to see your day</p>
+            </div>
+            <div className="bg-white rounded-2xl p-6 shadow-sm">
+              <label className="text-[13px] font-semibold text-[#8E8E93] mb-1.5 block">USERNAME</label>
+              <input value={username} onChange={e=>setUsername(e.target.value)} autoCapitalize="none" autoCorrect="off" placeholder="your username"
+                className="w-full bg-[#F2F2F7] rounded-xl px-4 py-3 mb-4 outline-none focus:ring-2 focus:ring-[#007AFF]/40"/>
+              <label className="text-[13px] font-semibold text-[#8E8E93] mb-1.5 block">PASSWORD</label>
+              <input value={password} onChange={e=>setPassword(e.target.value)} onKeyDown={e=>e.key==="Enter"&&submit()} type="password" placeholder="••••••••"
+                className="w-full bg-[#F2F2F7] rounded-xl px-4 py-3 mb-4 outline-none focus:ring-2 focus:ring-[#007AFF]/40"/>
+              {err && <p className="text-[13px] text-[#FF3B30] mb-3">{err}</p>}
+              <button onClick={submit} disabled={busy} className="w-full py-3.5 rounded-xl text-[17px] font-semibold text-white transition active:scale-[0.98]"
+                style={{background:busy?"#C7C7CC":"#007AFF"}}>{busy?"Signing in…":"Sign In"}</button>
+            </div>
+            <p className="text-center text-[12px] text-[#C7C7CC] mt-5">Accounts are created by your admin.</p>
+          </div>
+        </div>
+      );
+    }
+
+    /* ----------------------------- user day ----------------------------- */
+    function UserDay({ me }) {
+      const [dateStr,setDateStr]=useState(todayISO());
+      const [tasks,setTasks]=useState([]); const [sheet,setSheet]=useState(false); const [loading,setLoading]=useState(true);
+      const load=async()=>{ setLoading(true); try{ const r=await api(`/my/day?date=${dateStr}`); setTasks(r.tasks);}catch{} setLoading(false); };
+      useEffect(()=>{ load(); },[dateStr]);
+      const setStatus=async(id,s)=>{ setTasks(p=>p.map(t=>t.id===id?{...t,status:s}:t)); try{ await api("/status",{method:"POST",body:{task_id:id,date:dateStr,status:s}});}catch{ load(); } };
+      const del=async(id)=>{ setTasks(p=>p.filter(t=>t.id!==id)); try{ await api(`/tasks/${id}`,{method:"DELETE"});}catch{ load(); } };
+      const done=tasks.filter(t=>t.status==="done").length;
+      const pct=tasks.length?Math.round(done/tasks.length*100):0;
+      return (
+        <div className="pb-28">
+          <DateStrip dateStr={dateStr} setDateStr={setDateStr}/>
+          {tasks.length>0 && (
+            <div className="bg-white rounded-2xl p-4 mb-4 shadow-sm">
+              <div className="flex justify-between items-baseline mb-2">
+                <span className="text-[14px] font-semibold text-[#1C1C1E]">Today's progress</span>
+                <span className="text-[14px] font-bold" style={{color:pct===100?"#34C759":"#007AFF"}}>{done}/{tasks.length}</span>
+              </div>
+              <div className="h-2.5 bg-[#F2F2F7] rounded-full overflow-hidden"><div className="h-full rounded-full transition-all duration-500" style={{width:`${pct}%`,background:pct===100?"#34C759":"#007AFF"}}/></div>
+            </div>
+          )}
+          {loading ? <p className="text-center text-[#C7C7CC] py-16">Loading…</p> :
+           tasks.length===0 ? (
+            <div className="text-center py-16"><div className="text-[44px] mb-2">☀️</div>
+              <p className="text-[16px] text-[#8E8E93] font-medium">No tasks for this day.</p>
+              <p className="text-[14px] text-[#C7C7CC]">Tap + to add one.</p></div>
+           ) : (
+            <div className="space-y-3">
+              {tasks.map(t=>(
+                <div key={t.id} className="bg-white rounded-2xl p-4 shadow-sm">
+                  <div className="flex items-start justify-between gap-3 mb-3">
+                    <div className="flex-1">
+                      <p className="text-[16px] font-semibold text-[#1C1C1E] leading-snug">{t.title}</p>
+                      {t.type==="recurring" && <span className="inline-flex items-center gap-1 text-[12px] text-[#8E8E93] mt-1 font-medium"><Repeat size={11}/> {t.days.map(d=>DAYS[d]).join(", ")}</span>}
+                    </div>
+                    <button onClick={()=>del(t.id)} className="w-7 h-7 rounded-full bg-[#F2F2F7] flex items-center justify-center active:scale-90 transition shrink-0"><Trash size={14} color="#FF3B30"/></button>
+                  </div>
+                  <SegStatus value={t.status} onChange={s=>setStatus(t.id,s)}/>
+                </div>
+              ))}
+            </div>
+           )}
+          <button onClick={()=>setSheet(true)} className="fixed bottom-6 right-6 w-14 h-14 rounded-full bg-[#007AFF] flex items-center justify-center active:scale-90 transition" style={{boxShadow:"0 6px 20px rgba(0,122,255,0.45)"}}><Plus size={28} color="#fff" sw={2.5}/></button>
+          <AddTaskSheet open={sheet} onClose={()=>setSheet(false)} onSaved={load} users={[me]} defaultUserId={me.id} dateStr={dateStr}/>
+        </div>
+      );
+    }
+
+    /* ----------------------------- admin dashboard ----------------------------- */
+    function AdminDashboard({ users }) {
+      const [dateStr,setDateStr]=useState(todayISO());
+      const [data,setData]=useState(null); const [sheet,setSheet]=useState(false); const [loading,setLoading]=useState(true);
+      const load=async()=>{ setLoading(true); try{ setData(await api(`/admin/day?date=${dateStr}`)); }catch{} setLoading(false); };
+      useEffect(()=>{ load(); },[dateStr]);
+      const setStatus=async(id,s)=>{ try{ await api("/status",{method:"POST",body:{task_id:id,date:dateStr,status:s}}); load(); }catch{} };
+      const del=async(id)=>{ try{ await api(`/tasks/${id}`,{method:"DELETE"}); load(); }catch{} };
+      const totals=data?.totals||{total:0,done:0,processing:0,todo:0};
+      return (
+        <div className="pb-28">
+          <DateStrip dateStr={dateStr} setDateStr={setDateStr}/>
+          <div className="bg-white rounded-2xl p-5 mb-3 shadow-sm">
+            <div className="flex items-end justify-between mb-3">
+              <div>
+                <div className="text-[40px] font-bold leading-none text-[#1C1C1E]">{totals.total}</div>
+                <div className="text-[13px] font-semibold text-[#8E8E93] mt-1">tasks today · {users.length} {users.length===1?"person":"people"}</div>
+              </div>
+              <div className="text-right">
+                <div className="text-[28px] font-bold leading-none" style={{color:totals.total&&totals.done===totals.total?"#34C759":"#007AFF"}}>{totals.total?Math.round(totals.done/totals.total*100):0}%</div>
+                <div className="text-[13px] font-semibold text-[#8E8E93] mt-1">complete</div>
+              </div>
+            </div>
+            <div className="h-3 rounded-full overflow-hidden flex bg-[#F2F2F7]">
+              {totals.done>0 && <div style={{width:`${totals.done/totals.total*100}%`,background:"#34C759"}}/>}
+              {totals.processing>0 && <div style={{width:`${totals.processing/totals.total*100}%`,background:"#FF9500"}}/>}
+            </div>
+          </div>
+          <div className="grid grid-cols-3 gap-3 mb-5">
+            {[["Done",totals.done,"#34C759"],["Processing",totals.processing,"#FF9500"],["To Do",totals.todo,"#8E8E93"]].map(([l,v,c])=>(
+              <div key={l} className="bg-white rounded-2xl p-4 shadow-sm text-center"><div className="text-[28px] font-bold" style={{color:c}}>{v}</div><div className="text-[12px] font-semibold text-[#8E8E93]">{l}</div></div>
+            ))}
+          </div>
+          {loading ? <p className="text-center text-[#C7C7CC] py-10">Loading…</p> : (
+            <div className="space-y-4">
+              {(data?.users||[]).map(u=>{
+                const list=u.tasks; const d=list.filter(t=>t.status==="done").length;
+                const p=list.filter(t=>t.status==="processing").length; const td=list.length-d-p;
+                const pct=list.length?Math.round(d/list.length*100):0;
+                return (
+                  <div key={u.id} className="bg-white rounded-2xl p-4 shadow-sm">
+                    <div className="flex items-center gap-3 mb-3">
+                      <div className="w-10 h-10 rounded-full flex items-center justify-center text-white font-bold text-[16px]" style={{background:u.color}}>{u.name[0]?.toUpperCase()}</div>
+                      <div className="flex-1 min-w-0"><p className="text-[16px] font-bold text-[#1C1C1E]">{u.name}</p>
+                        <p className="text-[12px] text-[#8E8E93] font-medium">{list.length?`${list.length} ${list.length===1?"task":"tasks"} assigned`:"No tasks today"}</p></div>
+                      {list.length>0 && <div className="text-right shrink-0"><span className="text-[18px] font-bold" style={{color:pct===100?"#34C759":"#007AFF"}}>{pct}%</span>{d===list.length && <span className="inline-block ml-1 -mb-1"><CheckCircle size={18} color="#34C759"/></span>}</div>}
+                    </div>
+                    {list.length>0 && (<>
+                      <div className="flex gap-2 mb-3">
+                        <span className="flex items-center gap-1 px-2.5 py-1 rounded-full text-[12px] font-semibold" style={{background:"#E7F9ED",color:"#34C759"}}><Check size={12} sw={3}/> {d} done</span>
+                        <span className="flex items-center gap-1 px-2.5 py-1 rounded-full text-[12px] font-semibold" style={{background:"#FFF4E5",color:"#FF9500"}}><Clock size={12} sw={3}/> {p} doing</span>
+                        <span className="flex items-center gap-1 px-2.5 py-1 rounded-full text-[12px] font-semibold" style={{background:"#F2F2F7",color:"#8E8E93"}}><Circle size={12} sw={3}/> {td} to do</span>
+                      </div>
+                      <div className="space-y-2 pl-1">
+                        {list.map(t=>(
+                          <div key={t.id} className="flex items-center justify-between gap-3 py-1.5 border-t border-[#F2F2F7] first:border-t-0">
+                            <span className="text-[14px] text-[#1C1C1E] flex-1">{t.title}</span>
+                            <StatusBadge value={t.status}/>
+                            <button onClick={()=>del(t.id)} className="active:scale-90 transition"><Trash size={14} color="#FF3B30"/></button>
+                          </div>
+                        ))}
+                      </div>
+                    </>)}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          {users.length>0 && <button onClick={()=>setSheet(true)} className="fixed bottom-6 right-6 w-14 h-14 rounded-full bg-[#007AFF] flex items-center justify-center active:scale-90 transition" style={{boxShadow:"0 6px 20px rgba(0,122,255,0.45)"}}><Plus size={28} color="#fff" sw={2.5}/></button>}
+          <AddTaskSheet open={sheet} onClose={()=>setSheet(false)} onSaved={load} users={users} defaultUserId={users[0]?.id} dateStr={dateStr}/>
+        </div>
+      );
+    }
+
+    /* ----------------------------- people (admin) ----------------------------- */
+    function People({ users, reload, meId }) {
+      const [name,setName]=useState(""); const [username,setUsername]=useState(""); const [password,setPassword]=useState("");
+      const [role,setRole]=useState("user"); const [err,setErr]=useState(""); const [busy,setBusy]=useState(false);
+      const [copiedId,setCopiedId]=useState(null);
+      const add=async()=>{
+        if(!name||!username||!password||busy) return; setBusy(true); setErr("");
+        try{ await api("/users",{method:"POST",body:{name,username,password,role}}); setName("");setUsername("");setPassword("");setRole("user"); reload(); }
+        catch(e){ setErr(e.message);} finally{ setBusy(false);}
+      };
+      const del=async(id)=>{ if(!confirm("Remove this person and all their tasks?")) return; try{ await api(`/users/${id}`,{method:"DELETE"}); reload(); }catch(e){ alert(e.message);} };
+      const copyCreds=async(u)=>{
+        const link=window.location.origin+"/";
+        const text=`Login: ${link}\nUsername: ${u.username}\nPassword: ${u.password||""}`;
+        const ok=await copyText(text);
+        if(ok){ setCopiedId(u.id); setTimeout(()=>setCopiedId(c=>c===u.id?null:c),1800); }
+        else alert("Couldn't copy. Creds:\n\n"+text);
+      };
+      return (
+        <div className="pb-10">
+          <div className="bg-white rounded-2xl p-5 mb-5 shadow-sm">
+            <h2 className="text-[16px] font-bold text-[#1C1C1E] mb-4">Add a team member</h2>
+            <input value={name} onChange={e=>setName(e.target.value)} placeholder="Full name" className="w-full bg-[#F2F2F7] rounded-xl px-4 py-3 mb-3 outline-none focus:ring-2 focus:ring-[#007AFF]/40"/>
+            <input value={username} onChange={e=>setUsername(e.target.value)} autoCapitalize="none" autoCorrect="off" placeholder="Username (their login)" className="w-full bg-[#F2F2F7] rounded-xl px-4 py-3 mb-3 outline-none focus:ring-2 focus:ring-[#007AFF]/40"/>
+            <input value={password} onChange={e=>setPassword(e.target.value)} placeholder="Set a password" className="w-full bg-[#F2F2F7] rounded-xl px-4 py-3 mb-3 outline-none focus:ring-2 focus:ring-[#007AFF]/40"/>
+            <div className="flex bg-[#F2F2F7] rounded-xl p-1 gap-1 mb-4">
+              {[["user","Team member"],["admin","Admin"]].map(([v,l])=>(
+                <button key={v} onClick={()=>setRole(v)} className="flex-1 py-2 rounded-lg text-[14px] font-semibold transition" style={{background:role===v?"#fff":"transparent",color:role===v?"#007AFF":"#8E8E93",boxShadow:role===v?"0 1px 3px rgba(0,0,0,0.12)":"none"}}>{l}</button>
+              ))}
+            </div>
+            {err && <p className="text-[13px] text-[#FF3B30] mb-3">{err}</p>}
+            <button onClick={add} disabled={busy} className="w-full py-3 rounded-xl text-[16px] font-semibold text-white transition active:scale-[0.98]" style={{background:busy?"#C7C7CC":"#007AFF"}}>{busy?"Creating…":"Create account"}</button>
+          </div>
+          <h2 className="text-[13px] font-semibold text-[#8E8E93] mb-2 px-1">{users.length} {users.length===1?"PERSON":"PEOPLE"}</h2>
+          <div className="space-y-2">
+            {users.map(u=>(
+              <div key={u.id} className="flex items-center gap-3 bg-white rounded-2xl p-3.5 shadow-sm">
+                <div className="w-10 h-10 rounded-full flex items-center justify-center text-white font-bold text-[16px]" style={{background:u.color}}>{u.name[0]?.toUpperCase()}</div>
+                <div className="flex-1 min-w-0"><p className="text-[15px] font-bold text-[#1C1C1E] truncate">{u.name} {u.role==="admin" && <span className="text-[11px] font-semibold text-[#007AFF] bg-[#007AFF]/10 px-1.5 py-0.5 rounded ml-1">ADMIN</span>}</p><p className="text-[12px] text-[#8E8E93] truncate">@{u.username}</p></div>
+                <button onClick={()=>copyCreds(u)} title="Copy login link, username & password"
+                  className="h-9 px-3 rounded-full flex items-center gap-1.5 active:scale-90 transition shrink-0 text-[13px] font-semibold"
+                  style={{background:copiedId===u.id?"#E7F9ED":"#F2F2F7", color:copiedId===u.id?"#34C759":"#007AFF"}}>
+                  {copiedId===u.id ? <><Check size={14} sw={3}/> Copied</> : <><Copy size={14}/> Creds</>}
+                </button>
+                {u.id!==meId && <button onClick={()=>del(u.id)} className="w-9 h-9 rounded-full bg-[#F2F2F7] flex items-center justify-center active:scale-90 transition shrink-0"><Trash size={15} color="#FF3B30"/></button>}
+              </div>
+            ))}
+          </div>
+        </div>
+      );
+    }
+
+    /* ----------------------------- root ----------------------------- */
+    function App() {
+      const [user,setUser]=useState(null); const [checking,setChecking]=useState(true);
+      const [users,setUsers]=useState([]); const [tab,setTab]=useState("dashboard");
+      const loadUsers=async()=>{ try{ setUsers(await api("/users")); }catch{} };
+      useEffect(()=>{
+        (async()=>{ if(localStorage.getItem("token")){ try{ const u=await api("/me"); setUser(u);}catch{} } setChecking(false); })();
+      },[]);
+      useEffect(()=>{ if(user?.role==="admin") loadUsers(); },[user]);
+      const logout=()=>{ localStorage.removeItem("token"); setUser(null); };
+
+      if(checking) return <div className="min-h-screen flex items-center justify-center text-[#C7C7CC]">Loading…</div>;
+      if(!user) return <Login onLogin={setUser}/>;
+
+      return (
+        <div className="min-h-screen">
+          <div className="max-w-md mx-auto px-5 py-6 min-h-screen">
+            <div className="flex items-center justify-between mb-5">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-full flex items-center justify-center text-white font-bold text-[17px]" style={{background:user.color}}>{user.name[0]?.toUpperCase()}</div>
+                <div><p className="text-[12px] text-[#8E8E93] font-medium -mb-0.5">{user.role==="admin"?"Admin":"Signed in"}</p><p className="text-[18px] font-bold text-[#1C1C1E] leading-tight">{user.name}</p></div>
+              </div>
+              <button onClick={logout} className="w-9 h-9 rounded-full bg-white shadow-sm flex items-center justify-center active:scale-90 transition"><LogOut size={18} color="#8E8E93"/></button>
+            </div>
+
+            {user.role==="admin" ? (
+              <>
+                <div className="flex bg-[#E3E3E8] rounded-xl p-1 gap-1 mb-5">
+                  {[["dashboard","Dashboard",Grid],["people","People",Users]].map(([v,l,Ic])=>(
+                    <button key={v} onClick={()=>setTab(v)} className="flex-1 flex items-center justify-center gap-1.5 py-2.5 rounded-lg text-[14px] font-semibold transition" style={{background:tab===v?"#fff":"transparent",color:tab===v?"#1C1C1E":"#8E8E93",boxShadow:tab===v?"0 1px 3px rgba(0,0,0,0.12)":"none"}}><Ic size={16}/> {l}</button>
+                  ))}
+                </div>
+                {tab==="dashboard" ? <AdminDashboard users={users}/> : <People users={users} reload={loadUsers} meId={user.id}/>}
+              </>
+            ) : <UserDay me={user}/>}
+          </div>
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+  </script>
+
+  <script>
+    // Register the service worker so the app is installable + launches offline.
+    if ("serviceWorker" in navigator) {
+      window.addEventListener("load", () => {
+        navigator.serviceWorker.register("/sw.js").catch(() => {});
+      });
+    }
+  </script>
+</body>
+</html>

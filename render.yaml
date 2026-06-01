@@ -1,0 +1,22 @@
+# Render Blueprint — free hosting for Daily Tasks.
+# In Render: New + > Blueprint > connect this repo. Render reads this file.
+services:
+  - type: web
+    name: daily-tasks
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.4"
+      - key: SECRET_KEY        # random, generated once by Render and kept stable
+        generateValue: true
+      - key: ADMIN_USERNAME    # the admin login you'll use on first run
+        value: admin
+      - key: ADMIN_NAME
+        value: Admin
+      - key: ADMIN_PASSWORD    # set this yourself in the Render dashboard (not stored in the repo)
+        sync: false
+      - key: TOKEN_DAYS
+        value: "30"
