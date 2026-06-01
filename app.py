@@ -12,12 +12,14 @@ CHANGE THESE in production via the .env / environment variables.
 """
 
 import os
+import io
+import csv
 import json
 from datetime import datetime, timedelta, date as date_cls
 from pathlib import Path
 
 from fastapi import FastAPI, Depends, HTTPException, status as http_status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel
@@ -229,6 +231,11 @@ class UserIn(BaseModel):
     role: str = "user"
 
 
+class UserEditIn(BaseModel):
+    name: str | None = None
+    username: str | None = None
+
+
 class PasswordIn(BaseModel):
     password: str
 
@@ -247,6 +254,13 @@ class BulkTaskIn(BaseModel):
     days: list[int] | None = None  # JS weekdays 0=Sun..6=Sat
     date: str | None = None        # YYYY-MM-DD for onetime
     user_id: int | None = None     # admin may assign to another user
+
+
+class TaskEditIn(BaseModel):
+    title: str | None = None
+    type: str | None = None
+    days: list[int] | None = None
+    date: str | None = None
 
 
 class StatusIn(BaseModel):
@@ -294,6 +308,27 @@ def create_user(body: UserIn, admin: User = Depends(require_admin),
              color=AVATAR_COLORS[count % len(AVATAR_COLORS)],
              manager_id=admin.id)              # new user belongs to its creator
     db.add(u)
+    db.commit()
+    db.refresh(u)
+    return serialize_user(u, include_secret=True)
+
+
+@app.put("/api/users/{user_id}")
+def edit_user(user_id: int, body: UserEditIn,
+              admin: User = Depends(require_admin), db: Session = Depends(get_db)):
+    u = db.get(User, user_id)
+    if not u or u.manager_id != admin.id:
+        raise HTTPException(404, "User not found")
+    if body.name is not None and body.name.strip():
+        u.name = body.name.strip()
+    if body.username is not None:
+        username = body.username.lower().strip()
+        if not username:
+            raise HTTPException(400, "Username can't be empty")
+        clash = db.query(User).filter(User.username == username, User.id != user_id).first()
+        if clash:
+            raise HTTPException(400, "That username is taken")
+        u.username = username
     db.commit()
     db.refresh(u)
     return serialize_user(u, include_secret=True)
@@ -359,6 +394,16 @@ def make_task(target_id, title, type_, days, date) -> Task:
                 days=json.dumps(sorted(days)) if days else None, date=date)
 
 
+def can_manage_task(u: User, t: Task, db: Session) -> bool:
+    """A task is yours if it's your own, or you're the admin who owns its user."""
+    if t.user_id == u.id:
+        return True
+    if u.role == "admin":
+        owner = db.get(User, t.user_id)
+        return bool(owner and owner.manager_id == u.id)
+    return False
+
+
 @app.post("/api/tasks")
 def create_task(body: TaskIn, u: User = Depends(current_user),
                 db: Session = Depends(get_db)):
@@ -389,13 +434,52 @@ def create_tasks_bulk(body: BulkTaskIn, u: User = Depends(current_user),
     return {"created": len(tasks), "tasks": [serialize_task(t, "todo") for t in tasks]}
 
 
+@app.get("/api/users/{user_id}/tasks")
+def list_user_tasks(user_id: int, u: User = Depends(current_user),
+                    db: Session = Depends(get_db)):
+    """All of a user's tasks (any date) — for the manage/edit sheet."""
+    if user_id != u.id:
+        if u.role != "admin":
+            raise HTTPException(403, "Admin only")
+        target = db.get(User, user_id)
+        if not target or target.manager_id != u.id:
+            raise HTTPException(404, "User not found")
+    tasks = db.query(Task).filter(Task.user_id == user_id).order_by(Task.created_at).all()
+    return [serialize_task(t, "todo") for t in tasks]
+
+
+@app.put("/api/tasks/{task_id}")
+def update_task(task_id: int, body: TaskEditIn, u: User = Depends(current_user),
+                db: Session = Depends(get_db)):
+    t = db.get(Task, task_id)
+    if not t:
+        raise HTTPException(404, "Task not found")
+    if not can_manage_task(u, t, db):
+        raise HTTPException(403, "Not your task")
+    if body.title is not None and body.title.strip():
+        t.title = body.title.strip()
+    if body.type is not None or body.days is not None or body.date is not None:
+        new_type = body.type or t.type
+        cur_days = json.loads(t.days) if t.days else None
+        new_days = body.days if body.days is not None else cur_days
+        new_date = body.date if body.date is not None else t.date
+        validate_schedule(new_type, new_days if new_type == "recurring" else None,
+                          new_date if new_type == "onetime" else None)
+        t.type = new_type
+        t.days = json.dumps(sorted(new_days)) if (new_type == "recurring" and new_days) else None
+        t.date = new_date if new_type == "onetime" else None
+    db.commit()
+    db.refresh(t)
+    return serialize_task(t, "todo")
+
+
 @app.delete("/api/tasks/{task_id}", status_code=204)
 def delete_task(task_id: int, u: User = Depends(current_user),
                 db: Session = Depends(get_db)):
     t = db.get(Task, task_id)
     if not t:
         raise HTTPException(404, "Task not found")
-    if t.user_id != u.id and u.role != "admin":
+    if not can_manage_task(u, t, db):
         raise HTTPException(403, "Not your task")
     db.query(StatusEntry).filter(StatusEntry.task_id == task_id).delete(
         synchronize_session=False)
@@ -411,7 +495,7 @@ def set_status(body: StatusIn, u: User = Depends(current_user),
     t = db.get(Task, body.task_id)
     if not t:
         raise HTTPException(404, "Task not found")
-    if t.user_id != u.id and u.role != "admin":
+    if not can_manage_task(u, t, db):
         raise HTTPException(403, "Not your task")
     row = db.query(StatusEntry).filter_by(task_id=body.task_id, date=body.date).first()
     if row:
@@ -459,6 +543,38 @@ def admin_day(date: str, admin: User = Depends(require_admin),
         "totals": {"total": total, "done": done,
                    "processing": processing, "todo": total - done - processing},
     }
+
+
+DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+
+
+@app.get("/api/admin/report")
+def admin_report(date: str, admin: User = Depends(require_admin),
+                 db: Session = Depends(get_db)):
+    """Download a CSV of every user's tasks + status + notes for the given date."""
+    users = (db.query(User).filter(User.manager_id == admin.id)
+               .order_by(User.created_at).all())
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["Date", "User", "Username", "Task", "Repeat", "Status", "Note"])
+    status_label = {"todo": "To Do", "processing": "Processing", "done": "Done"}
+    for usr in users:
+        tasks = db.query(Task).filter(Task.user_id == usr.id).all()
+        applied = [t for t in tasks if task_applies(t, date)]
+        if not applied:
+            w.writerow([date, usr.name, usr.username, "(no tasks)", "", "", ""])
+        for t in applied:
+            s, c = status_info(db, t.id, date)
+            if t.type == "recurring":
+                repeat = " ".join(DAY_NAMES[d] for d in json.loads(t.days or "[]"))
+            else:
+                repeat = "One-time"
+            w.writerow([date, usr.name, usr.username, t.title, repeat,
+                        status_label.get(s, s), c])
+    csv_bytes = buf.getvalue()
+    filename = f"task4u-report-{date}.csv"
+    return Response(content=csv_bytes, media_type="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
 
 # ---------------------------------------------------------------- frontend / PWA
